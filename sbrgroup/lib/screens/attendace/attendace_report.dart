@@ -5,6 +5,7 @@ import 'package:ajna/main.dart';
 import 'package:ajna/screens/api_endpoints.dart';
 import 'package:ajna/screens/attendace/absent_list_screen.dart';
 import 'package:ajna/screens/attendace/generate_report_screen.dart';
+import 'package:ajna/screens/attendace/missing_emergency_screen.dart';
 import 'package:ajna/screens/connectivity_handler.dart';
 import 'package:ajna/screens/error_handler.dart';
 import 'package:ajna/screens/util.dart';
@@ -222,6 +223,102 @@ class LocationWiseReport {
   }
 }
 
+/// One role's required vs attended head count at a project, from the web
+/// dashboard's "Manpower Deployment" table. Counts are read through
+/// [LocationWiseReport._toInt] for the same mixed-number-type reason.
+class DeploymentRole {
+  final String roleName;
+  final int dayRequired;
+  final int dayAttended;
+  final int nightRequired;
+  final int nightAttended;
+  final int requiredCount;
+  final int attendedCount;
+  final int shortfall;
+
+  DeploymentRole({
+    required this.roleName,
+    required this.dayRequired,
+    required this.dayAttended,
+    required this.nightRequired,
+    required this.nightAttended,
+    required this.requiredCount,
+    required this.attendedCount,
+    required this.shortfall,
+  });
+
+  factory DeploymentRole.fromJson(Map<String, dynamic> json) {
+    int n(String key) => LocationWiseReport._toInt(json[key]);
+    return DeploymentRole(
+      roleName: json['roleName']?.toString() ?? 'Unknown',
+      dayRequired: n('dayRequired'),
+      dayAttended: n('dayAttended'),
+      nightRequired: n('nightRequired'),
+      nightAttended: n('nightAttended'),
+      requiredCount: n('required'),
+      attendedCount: n('attended'),
+      shortfall: n('shortfall'),
+    );
+  }
+}
+
+/// One project in the manpower deployment list. [deploymentPercent] is null
+/// when the project has no requirement configured — the web shows "Not
+/// configured" for that, not 0%.
+class DeploymentProject {
+  final int projectId;
+  final String projectName;
+  final int dayRequired;
+  final int dayAttended;
+  final int nightRequired;
+  final int nightAttended;
+  final int requiredCount;
+  final int attendedCount;
+  final int shortfall;
+  final double? deploymentPercent;
+  final List<DeploymentRole> roles;
+
+  DeploymentProject({
+    required this.projectId,
+    required this.projectName,
+    required this.dayRequired,
+    required this.dayAttended,
+    required this.nightRequired,
+    required this.nightAttended,
+    required this.requiredCount,
+    required this.attendedCount,
+    required this.shortfall,
+    required this.deploymentPercent,
+    required this.roles,
+  });
+
+  factory DeploymentProject.fromJson(Map<String, dynamic> json) {
+    int n(String key) => LocationWiseReport._toInt(json[key]);
+    final dynamic percent = json['deploymentPercent'];
+    final dynamic roles = json['roles'];
+    return DeploymentProject(
+      projectId: n('projectId'),
+      projectName: json['projectName']?.toString() ?? 'Unknown',
+      dayRequired: n('dayRequired'),
+      dayAttended: n('dayAttended'),
+      nightRequired: n('nightRequired'),
+      nightAttended: n('nightAttended'),
+      requiredCount: n('required'),
+      attendedCount: n('attended'),
+      shortfall: n('shortfall'),
+      deploymentPercent: percent is num
+          ? percent.toDouble()
+          : double.tryParse(percent?.toString() ?? ''),
+      roles: roles is List
+          ? roles
+              .whereType<Map<String, dynamic>>()
+              .map(DeploymentRole.fromJson)
+              .toList()
+          : const [],
+    );
+  }
+}
+
 class AttendanceReportScreen extends StatefulWidget {
   @override
   _AttendanceReportScreenState createState() => _AttendanceReportScreenState();
@@ -284,6 +381,61 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
   int get roleTotal =>
       roleReportDetails.fold(0, (s, r) => s + r.totalAttendance);
 
+  // Manpower deployment — required vs attended per project for one day. As on
+  // the web it has its own date, project and shift; only the role comes from
+  // the filter bar.
+  DateTime deploymentDate = DateTime.now();
+  int deploymentProjectId = 0;
+  int deploymentShiftId = 0; // 0 = both shifts
+  List<MapEntry<int, String>> deploymentProjects = [];
+  List<DeploymentProject> deploymentData = [];
+  bool isDeploymentLoading = false;
+  bool deploymentFailed = false;
+
+  /// False until the tab has loaded once, and again whenever the role filter
+  /// changes while another tab is on screen — so it refetches on next open.
+  bool _deploymentLoaded = false;
+
+  /// Date, project and shift can change faster than the request returns; only
+  /// the latest response is applied.
+  int _deploymentRequestId = 0;
+  final Set<int> expandedDeploymentIds = {};
+
+  /// Missing Emergency Details tile — only for organisations listed in common
+  /// reference MISSING_EMERGENCY_ALERT / MED_ALERT_ORGANIZATION_IDS, as on the
+  /// web. The count is today's logged-in employees missing those details.
+  bool showMissingEmergency = false;
+  int missingEmergencyCount = 0;
+
+  /// Shift_Timings keys the backend reads as day and night.
+  static const String _dayShiftKey = 'Morning Shift One';
+  static const String _nightShiftKey = 'Night Shift';
+
+  int _deploymentSum(int Function(DeploymentProject p) field) =>
+      deploymentData.fold(0, (s, p) => s + field(p));
+  int get deploymentRequired => _deploymentSum((p) => p.requiredCount);
+  int get deploymentAttended => _deploymentSum((p) => p.attendedCount);
+  int get deploymentShortfall => _deploymentSum((p) => p.shortfall);
+
+  /// Same rule as the web and the backend: the share of the requirement that
+  /// was covered, to one decimal. Null when nothing is configured.
+  double? get deploymentPercent {
+    final int required = deploymentRequired;
+    if (required == 0) return null;
+    return ((required - deploymentShortfall) * 1000 / required).round() / 10;
+  }
+
+  String? get _deploymentShiftKey {
+    if (deploymentShiftId == 0) return null;
+    final match = shifts.where((s) => s.id == deploymentShiftId);
+    return match.isEmpty ? null : match.first.commonRefKey;
+  }
+
+  /// Day figures show unless only the night shift is picked, and the other way
+  /// round — the web hides the same columns.
+  bool get showDeploymentDay => _deploymentShiftKey != _nightShiftKey;
+  bool get showDeploymentNight => _deploymentShiftKey != _dayShiftKey;
+
   @override
   void initState() {
     super.initState();
@@ -328,6 +480,7 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
       // list already filled. '' means every status, matching "All Attendance".
       fetchAttendanceDetails('', '');
       fetchRoles();
+      fetchMissingEmergencyCount();
     } catch (error) {
       ErrorHandler.handleError(
         context,
@@ -624,6 +777,11 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
     // refresh was running the dashboard — and the two breakdowns under it —
     // twice on every pull.
     await _initializeData();
+    if (activeView == 'deployment') {
+      await fetchManpowerDeployment();
+    } else {
+      _deploymentLoaded = false;
+    }
   }
 
   Future<void> fetchAttendanceDetails(
@@ -809,6 +967,130 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
       setState(() => locationWiseDetails = []);
     } finally {
       if (mounted) setState(() => isLocationWiseLoading = false);
+    }
+  }
+
+  /// Shows the Missing Emergency Details tile for listed organisations and
+  /// fills its count. Fails quietly: any error simply leaves the tile hidden.
+  Future<void> fetchMissingEmergencyCount() async {
+    if (organizationId == null) return;
+    try {
+      final refResponse = await ApiService.getCommonReferenceDetails(
+          'MISSING_EMERGENCY_ALERT');
+      if (refResponse.statusCode != 200) return;
+      final decoded = jsonDecode(refResponse.body);
+      final List<dynamic> refs = decoded is List ? decoded : const [];
+      final String ids = refs
+              .whereType<Map<String, dynamic>>()
+              .where((r) => r['commonRefKey'] == 'MED_ALERT_ORGANIZATION_IDS')
+              .map((r) => r['commonRefValue']?.toString())
+              .firstWhere((v) => v != null, orElse: () => null) ??
+          '';
+      final bool allowed = ids
+          .split(',')
+          .map((id) => int.tryParse(id.trim()))
+          .contains(organizationId);
+      if (!mounted) return;
+      setState(() => showMissingEmergency = allowed);
+      if (!allowed) return;
+
+      final response = await ApiService.fetchMissingEmergencyDetails(
+          organizationId: organizationId!, page: 0, size: 1);
+      if (response.statusCode != 200) {
+        debugPrint('Missing emergency count failed: HTTP '
+            '${response.statusCode}');
+        return;
+      }
+      final page = jsonDecode(response.body);
+      if (!mounted) return;
+      setState(() {
+        missingEmergencyCount = page is Map
+            ? int.tryParse('${page['totalRecords']}') ?? 0
+            : 0;
+      });
+    } catch (error) {
+      debugPrint('Missing emergency count error: $error');
+    }
+  }
+
+  /// Projects for the deployment Project filter. Loaded once, on first open of
+  /// the tab, and fails quietly — without it the filter simply offers "All".
+  Future<void> fetchDeploymentProjects() async {
+    if (organizationId == null || deploymentProjects.isNotEmpty) return;
+    try {
+      final response =
+          await ApiService.fetchOrgProjectsInOtScreen(organizationId!);
+      if (response.statusCode == 200) {
+        final decoded = jsonDecode(response.body);
+        final List<dynamic> rows = decoded is List ? decoded : const [];
+        if (!mounted) return;
+        setState(() {
+          deploymentProjects = rows
+              .whereType<Map<String, dynamic>>()
+              .where((p) => p['projectId'] != null)
+              .map((p) => MapEntry(LocationWiseReport._toInt(p['projectId']),
+                  p['projectName']?.toString() ?? 'Unknown'))
+              .toList();
+        });
+      } else {
+        debugPrint('Deployment projects failed: HTTP ${response.statusCode} '
+            '${response.body}');
+      }
+    } catch (error) {
+      debugPrint('Deployment projects error: $error');
+    }
+  }
+
+  /// The web dashboard's "Manpower Deployment" figures for the chosen date,
+  /// project and shift, and the role from the filter bar.
+  Future<void> fetchManpowerDeployment() async {
+    if (organizationId == null) return;
+    final int requestId = ++_deploymentRequestId;
+    setState(() {
+      isDeploymentLoading = true;
+      deploymentFailed = false;
+    });
+
+    try {
+      final response = await ApiService.fetchManpowerDeployment(
+        organizationId!,
+        DateFormat('yyyy-MM-dd').format(deploymentDate),
+        deploymentProjectId,
+        deploymentShiftId,
+        selectedRole,
+      );
+      if (!mounted || requestId != _deploymentRequestId) return;
+
+      if (response.statusCode == 200) {
+        final decoded = jsonDecode(response.body);
+        final List<dynamic> rows = decoded is List ? decoded : const [];
+        setState(() {
+          deploymentData = rows
+              .whereType<Map<String, dynamic>>()
+              .map(DeploymentProject.fromJson)
+              .toList();
+          expandedDeploymentIds.clear();
+          _deploymentLoaded = true;
+        });
+      } else {
+        debugPrint('Manpower deployment failed: HTTP ${response.statusCode} '
+            '${response.body}');
+        setState(() {
+          deploymentData = [];
+          deploymentFailed = true;
+        });
+      }
+    } catch (error) {
+      debugPrint('Manpower deployment error: $error');
+      if (!mounted || requestId != _deploymentRequestId) return;
+      setState(() {
+        deploymentData = [];
+        deploymentFailed = true;
+      });
+    } finally {
+      if (mounted && requestId == _deploymentRequestId) {
+        setState(() => isDeploymentLoading = false);
+      }
     }
   }
 
@@ -1407,6 +1689,12 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
     setState(() => selectedRole = value);
     fetchAttendanceDashboard();
     fetchAttendanceDetails(selectedStatus, '');
+    // Deployment shares the role filter with the web's bar.
+    if (activeView == 'deployment') {
+      fetchManpowerDeployment();
+    } else {
+      _deploymentLoaded = false;
+    }
   }
 
   /// Shifts are multi-select, so the sheet edits a local copy and applies once
@@ -1929,6 +2217,609 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
     );
   }
 
+  /// The web's orange "Missing Emergency Details" KPI, as one row under the
+  /// summary. Always about today, whatever the filters above say.
+  Widget _missingEmergencyTile() {
+    final bool any = missingEmergencyCount > 0;
+    final Color tone = any ? AppColors.warning : AppColors.success;
+
+    return Material(
+      color: AppColors.tint(tone, 0.08),
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () async {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const MissingEmergencyScreen()),
+          );
+          // Someone may have been filled in while the list was open.
+          if (mounted) fetchMissingEmergencyCount();
+        },
+        child: Ink(
+          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AppColors.tint(tone, 0.28)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: AppColors.tint(tone, 0.16),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  any
+                      ? Icons.contact_emergency_outlined
+                      : Icons.verified_user_outlined,
+                  size: 19,
+                  color: tone,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Missing Emergency Details',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    Text(
+                      any
+                          ? 'Logged in today without contact or Aadhaar'
+                          : 'Everyone logged in today is complete',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 11.5, color: AppColors.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '$missingEmergencyCount',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w800,
+                  color: tone,
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, color: AppColors.textFaint),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Manpower deployment
+  // ---------------------------------------------------------------------------
+  /// Fully covered, mostly covered, or short — the web's pill tones.
+  Color _deploymentTone(double? percent) {
+    if (percent == null) return AppColors.textFaint;
+    if (percent >= 100) return AppColors.success;
+    return percent >= 90 ? AppColors.warning : AppColors.danger;
+  }
+
+  String _percentLabel(double? percent) {
+    if (percent == null) return 'Not configured';
+    return percent == percent.roundToDouble()
+        ? '${percent.toInt()}%'
+        : '${percent.toStringAsFixed(1)}%';
+  }
+
+  /// Shift options read Day / Night, the way the figures below are split.
+  String _deploymentShiftLabel(ShiftTiming shift) {
+    if (shift.commonRefKey == _dayShiftKey) {
+      return 'Day shift (${shift.commonRefValue})';
+    }
+    if (shift.commonRefKey == _nightShiftKey) {
+      return 'Night shift (${shift.commonRefValue})';
+    }
+    return '${shift.commonRefKey} ${shift.commonRefValue}'.trim();
+  }
+
+  bool get _deploymentIsToday {
+    final DateTime now = DateTime.now();
+    return deploymentDate.year == now.year &&
+        deploymentDate.month == now.month &&
+        deploymentDate.day == now.day;
+  }
+
+  String get _deploymentProjectLabel {
+    if (deploymentProjectId == 0) return 'All projects';
+    final match = deploymentProjects.where((p) => p.key == deploymentProjectId);
+    return match.isEmpty ? 'Project' : match.first.value;
+  }
+
+  String get _deploymentShiftPillLabel {
+    if (deploymentShiftId == 0) return 'Both shifts';
+    if (_deploymentShiftKey == _dayShiftKey) return 'Day shift';
+    if (_deploymentShiftKey == _nightShiftKey) return 'Night shift';
+    final match = shifts.where((s) => s.id == deploymentShiftId);
+    return match.isEmpty ? 'Shift' : match.first.commonRefKey;
+  }
+
+  Future<void> _pickDeploymentDate() async {
+    final DateTime now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: deploymentDate,
+      firstDate: DateTime(now.year - 5),
+      lastDate: now,
+      builder: (context, child) => Theme(
+        data: Theme.of(context).copyWith(
+          colorScheme: Theme.of(context)
+              .colorScheme
+              .copyWith(primary: AppColors.primary),
+        ),
+        child: child!,
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => deploymentDate = picked);
+    fetchManpowerDeployment();
+  }
+
+  void _openDeploymentProjectSheet() {
+    String query = '';
+    _showFilterSheet(
+      title: 'Project',
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) {
+          final shown = query.isEmpty
+              ? deploymentProjects
+              : deploymentProjects
+                  .where((p) =>
+                      p.value.toLowerCase().contains(query.toLowerCase()))
+                  .toList();
+          void apply(int id) {
+            Navigator.pop(sheetContext);
+            setState(() => deploymentProjectId = id);
+            fetchManpowerDeployment();
+          }
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (deploymentProjects.length > 6)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+                  child: TextField(
+                    onChanged: (v) => setSheetState(() => query = v),
+                    style: TextStyle(fontSize: 14, color: AppColors.textPrimary),
+                    decoration: InputDecoration(
+                      hintText: 'Search project',
+                      prefixIcon: const Icon(Icons.search, size: 20),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: AppColors.divider),
+                      ),
+                    ),
+                  ),
+                ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    _sheetOption(
+                      label: 'All projects',
+                      selected: deploymentProjectId == 0,
+                      onTap: () => apply(0),
+                    ),
+                    ...shown.map(
+                      (p) => _sheetOption(
+                        label: p.value,
+                        selected: deploymentProjectId == p.key,
+                        onTap: () => apply(p.key),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// Single choice, as on the web — the figures split into day and night.
+  void _openDeploymentShiftSheet() {
+    _showFilterSheet(
+      title: 'Shift',
+      builder: (sheetContext) {
+        void apply(int id) {
+          Navigator.pop(sheetContext);
+          setState(() => deploymentShiftId = id);
+          fetchManpowerDeployment();
+        }
+
+        return ListView(
+          shrinkWrap: true,
+          children: [
+            _sheetOption(
+              label: 'Both shifts',
+              selected: deploymentShiftId == 0,
+              onTap: () => apply(0),
+            ),
+            ...shifts.where((s) => s.id != 0).map(
+                  (s) => _sheetOption(
+                    label: _deploymentShiftLabel(s),
+                    selected: deploymentShiftId == s.id,
+                    onTap: () => apply(s.id),
+                  ),
+                ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// The tab's own filters. Date range, site and shift in the bar at the top
+  /// do not apply here; the role does.
+  Widget _deploymentFilterBar() {
+    return SizedBox(
+      height: 38,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        children: [
+          _filterPill(
+            icon: Icons.event_outlined,
+            label: _deploymentIsToday
+                ? 'Today'
+                : DateFormat('d MMM yyyy').format(deploymentDate),
+            isDefault: _deploymentIsToday,
+            onTap: _pickDeploymentDate,
+          ),
+          _filterPill(
+            icon: Icons.apartment_rounded,
+            label: _deploymentProjectLabel,
+            isDefault: deploymentProjectId == 0,
+            onTap: _openDeploymentProjectSheet,
+          ),
+          _filterPill(
+            icon: Icons.access_time,
+            label: _deploymentShiftPillLabel,
+            isDefault: deploymentShiftId == 0,
+            onTap: _openDeploymentShiftSheet,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _deploymentStat(String label, int value, Color tone) {
+    return Expanded(
+      child: Column(
+        children: [
+          Text(
+            '$value',
+            style: TextStyle(
+              fontSize: 21,
+              fontWeight: FontWeight.w800,
+              color: tone,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Required / Attended / Shortfall and the coverage bar — the web's four
+  /// KPI tiles folded into one card, like the attendance summary above.
+  Widget _deploymentSummaryCard() {
+    final double? percent = deploymentPercent;
+    final Color tone = _deploymentTone(percent);
+    final String shiftNote = !showDeploymentNight
+        ? ' · Day shift'
+        : !showDeploymentDay
+            ? ' · Night shift'
+            : '';
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 14, 12, 12),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.divider),
+        boxShadow: [
+          BoxShadow(
+            color: AppColors.shadow,
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              _deploymentStat(
+                  'Required', deploymentRequired, AppColors.textPrimary),
+              Container(width: 1, height: 34, color: AppColors.divider),
+              _deploymentStat(
+                  'Attended', deploymentAttended, AppColors.success),
+              Container(width: 1, height: 34, color: AppColors.divider),
+              _deploymentStat(
+                  'Shortfall', deploymentShortfall, AppColors.danger),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(
+              value: percent == null ? 0 : (percent / 100).clamp(0.0, 1.0),
+              minHeight: 8,
+              backgroundColor: AppColors.surfaceAlt,
+              valueColor: AlwaysStoppedAnimation<Color>(tone),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '${DateFormat('d MMM yyyy').format(deploymentDate)}$shiftNote',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.textFaint),
+                ),
+              ),
+              Text(
+                percent == null
+                    ? 'Not configured'
+                    : '${_percentLabel(percent)} deployed',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: tone,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// "Day 4/5 · Night 3/3", trimmed to the shifts on show.
+  String _shiftSplit(int dayAtt, int dayReq, int nightAtt, int nightReq) {
+    return [
+      if (showDeploymentDay) 'Day $dayAtt/$dayReq',
+      if (showDeploymentNight) 'Night $nightAtt/$nightReq',
+    ].join(' · ');
+  }
+
+  /// One project, tap to open its roles — the web table's expandable row.
+  Widget _deploymentProjectCard(DeploymentProject project) {
+    final bool expanded = expandedDeploymentIds.contains(project.projectId);
+    final Color tone = _deploymentTone(project.deploymentPercent);
+    final int roleCount = project.roles.length;
+
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.divider),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          children: [
+            InkWell(
+              onTap: roleCount == 0
+                  ? null
+                  : () => setState(() {
+                        if (!expandedDeploymentIds.remove(project.projectId)) {
+                          expandedDeploymentIds.add(project.projectId);
+                        }
+                      }),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 12, 12, 12),
+                child: Row(
+                  children: [
+                    Icon(
+                      expanded
+                          ? Icons.expand_more_rounded
+                          : Icons.chevron_right_rounded,
+                      size: 22,
+                      color: roleCount == 0
+                          ? AppColors.divider
+                          : AppColors.textSecondary,
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            project.projectName,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '$roleCount role${roleCount == 1 ? '' : 's'}'
+                            '${project.shortfall > 0 ? ' · ${project.shortfall} short' : ''}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: project.shortfall > 0
+                                  ? AppColors.danger
+                                  : AppColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          '${project.attendedCount} / ${project.requiredCount}',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: AppColors.tint(tone, 0.12),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            _percentLabel(project.deploymentPercent),
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: tone,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (expanded) ...[
+              Divider(height: 1, color: AppColors.divider),
+              ...project.roles.map(_deploymentRoleRow),
+              const SizedBox(height: 4),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _deploymentRoleRow(DeploymentRole role) {
+    final bool short = role.shortfall > 0;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(34, 10, 12, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  role.roleName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                Text(
+                  _shiftSplit(role.dayAttended, role.dayRequired,
+                      role.nightAttended, role.nightRequired),
+                  style: TextStyle(fontSize: 11, color: AppColors.textFaint),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Text(
+                '${role.attendedCount} / ${role.requiredCount}',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: short ? AppColors.danger : AppColors.textPrimary,
+                ),
+              ),
+              if (short)
+                Text(
+                  '${role.shortfall} short',
+                  style: TextStyle(fontSize: 10.5, color: AppColors.danger),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// The whole Deployment tab: its filters, the summary and the project list.
+  Widget _deploymentView() {
+    Widget body;
+    if (isDeploymentLoading && deploymentData.isEmpty) {
+      body = const Padding(
+        padding: EdgeInsets.symmetric(vertical: 48),
+        child: Center(
+            child: CircularProgressIndicator(color: AppColors.primary)),
+      );
+    } else if (deploymentFailed) {
+      body = _emptyState(
+        icon: Icons.cloud_off_rounded,
+        title: 'Couldn’t load deployment',
+        message: 'Pull down to try again.',
+      );
+    } else if (deploymentData.isEmpty) {
+      body = _emptyState(
+        icon: Icons.groups_outlined,
+        title: 'Nothing to show',
+        message: 'No requirement or attendance found for the selected filters.',
+      );
+    } else {
+      body = Column(
+        children: deploymentData.map(_deploymentProjectCard).toList(),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _deploymentFilterBar(),
+        const SizedBox(height: 12),
+        _deploymentSummaryCard(),
+        const SizedBox(height: 8),
+        // Keeps the list in place while a filter change reloads it.
+        SizedBox(
+          height: 3,
+          child: isDeploymentLoading && deploymentData.isNotEmpty
+              ? const LinearProgressIndicator(color: AppColors.primary)
+              : null,
+        ),
+        const SizedBox(height: 6),
+        body,
+      ],
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // Attendance list
   // ---------------------------------------------------------------------------
@@ -2143,6 +3034,8 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
         return 'SITE WISE ATTENDANCE';
       case 'role':
         return 'ROLE WISE ATTENDANCE';
+      case 'deployment':
+        return 'MANPOWER DEPLOYMENT';
       default:
         return selectedStatus.isEmpty
             ? 'ATTENDANCE LIST'
@@ -2160,6 +3053,10 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
         _filterBar(),
         const SizedBox(height: 12),
         _summaryCard(),
+        if (showMissingEmergency) ...[
+          const SizedBox(height: 10),
+          _missingEmergencyTile(),
+        ],
         const SizedBox(height: 12),
 
         // ---- View switcher ---------------------------------------------------
@@ -2177,15 +3074,24 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
                 view: 'attendance',
                 onSelect: () => fetchAttendanceDetails('', ''),
               ),
+              // Four segments on a phone width, so the labels are kept short.
               _viewSegment(
-                label: 'Site Report',
+                label: 'By Site',
                 view: 'site',
                 onSelect: fetchLocationWiseReport,
               ),
               _viewSegment(
-                label: 'Role Report',
+                label: 'By Role',
                 view: 'role',
                 onSelect: fetchRoleReport,
+              ),
+              _viewSegment(
+                label: 'Deployment',
+                view: 'deployment',
+                onSelect: () {
+                  fetchDeploymentProjects();
+                  if (!_deploymentLoaded) fetchManpowerDeployment();
+                },
               ),
             ],
           ),
@@ -2427,7 +3333,9 @@ class _AttendanceReportScreenState extends State<AttendanceReportScreen> {
                       sliver: SliverToBoxAdapter(
                         child: activeView == 'site'
                             ? _siteBreakdownList()
-                            : _roleBreakdownList(),
+                            : activeView == 'deployment'
+                                ? _deploymentView()
+                                : _roleBreakdownList(),
                       ),
                     ),
                   SliverToBoxAdapter(

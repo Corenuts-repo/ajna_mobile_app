@@ -37,12 +37,12 @@ class ApiService {
   static const String baseUrl4 = 'https://sbrgroup.salesncrm.com/';
   static const String notificationUrl = 'https://sbrgroup.salesncrm.com';
 
-  // static const String baseUrl1 = 'https://ad776369d415.ngrok-free.app/';
-  // static const String baseUrl2 = 'https://ad776369d415.ngrok-free.app/';
-  // static const String baseUrl3 = 'https://ad776369d415.ngrok-free.app/';
-  // static const String baseUrl4 = 'https://ad776369d415.ngrok-free.app/';
+  // static const String baseUrl1 = 'https://mutual-aeration-hamster.ngrok-free.dev/';
+  // static const String baseUrl2 = 'https://mutual-aeration-hamster.ngrok-free.dev/';
+  // static const String baseUrl3 = 'https://mutual-aeration-hamster.ngrok-free.dev/';
+  // static const String baseUrl4 = 'https://mutual-aeration-hamster.ngrok-free.dev/';
   // static const String notificationUrl =
-  //     'https://ad776369d415.ngrok-free.app';
+  //     'https://mutual-aeration-hamster.ngrok-free.dev';
 
   static final List<String> excludedEndpoints = [
     'api/user/user/signUp',
@@ -173,8 +173,11 @@ class ApiService {
   }
 
   // GET request method
-  static Future<http.Response> getRequest(
-      String baseUrl, String endpoint) async {
+  /// [extraHeaders] is for the few endpoints that read a value from a header
+  /// rather than the query string (e.g. `organizationId`); everything else
+  /// leaves it out and sends exactly what it always did.
+  static Future<http.Response> getRequest(String baseUrl, String endpoint,
+      {Map<String, String>? extraHeaders}) async {
     await initialize();
 
     final Uri uri = Uri.parse('$baseUrl$endpoint');
@@ -183,6 +186,7 @@ class ApiService {
         'Authorization': 'Bearer $accessToken',
       if (userId != null) 'proxyId': userId.toString(),
       if (userId != null) 'userId': userId.toString(),
+      ...?extraHeaders,
     };
 
     http.Response response = await http.get(
@@ -1144,6 +1148,46 @@ class ApiService {
     return await getRequest(baseUrl2, url);
   }
 
+  /// Required vs attended head count per project for one day — the web
+  /// dashboard's "Manpower Deployment" section. [date] is yyyy-MM-dd; 0 means
+  /// every project / both shifts / every role, as on the web.
+  static Future<http.Response> fetchManpowerDeployment(int organizationId,
+      String date, int projectId, int shiftId, String roleId) async {
+    final String url =
+        'api/facility-management/shiftBasedAttendance/dashboard/manpower-deployment'
+        '?organizationId=$organizationId&date=$date&projectId=$projectId'
+        '&shiftIds=$shiftId&roleId=$roleId';
+
+    return await getRequest(baseUrl2, url);
+  }
+
+  /// Employees who logged in today with no emergency contact name, number or
+  /// Aadhaar document — the web's Missing Emergency Details page. Paged
+  /// (`records` / `totalRecords`). The backend takes the organisation from a
+  /// header, not the query string.
+  static Future<http.Response> fetchMissingEmergencyDetails({
+    required int organizationId,
+    required int page,
+    required int size,
+    String employeeId = '',
+    String firstName = '',
+    String designation = '',
+  }) async {
+    final query = <String, String>{
+      'page': '$page',
+      'size': '$size',
+      if (employeeId.trim().isNotEmpty) 'employeeId': employeeId.trim(),
+      if (firstName.trim().isNotEmpty) 'firstName': firstName.trim(),
+      if (designation.trim().isNotEmpty) 'designation': designation.trim(),
+    };
+    return await getRequest(
+      baseUrl2,
+      'api/facility-management/shiftBasedAttendance/missingEmergencyDetails'
+      '?${Uri(queryParameters: query).query}',
+      extraHeaders: {'organizationId': '$organizationId'},
+    );
+  }
+
   static Future<http.Response> fetchRoles(
       int? organizationId, String selectedLocation) async {
     return await getRequest(baseUrl2,
@@ -1450,6 +1494,22 @@ class ApiService {
       String organizationId, String locationId, String userName) async {
     return await getRequest(baseUrl1,
         'api/user/user/location/users?organizationId=$organizationId&locationId=$locationId&userName=$userName');
+  }
+
+  /// The web's "Generate Report": the server builds the shift attendance
+  /// Excel for the date range and emails it to [userId]'s address. Returns a
+  /// plain-text message. [locationId] 0 means every site.
+  static Future<http.Response> mailAttendanceReport({
+    required String startDate,
+    required String endDate,
+    required int locationId,
+    required int userId,
+  }) async {
+    return await getRequest(
+        baseUrl2,
+        'api/facility-management/shiftBasedAttendance/mailAttendanceReport'
+        '?startDate=$startDate&endDate=$endDate'
+        '&selectlocationId=$locationId&userId=$userId');
   }
 
   static Future<http.Response> generateAttendanceExcel({
