@@ -5,6 +5,7 @@ import 'package:ajna/screens/api_endpoints.dart';
 import 'package:ajna/screens/app_bar.dart';
 import 'package:ajna/screens/attendace/attendace_report.dart';
 import 'package:ajna/screens/attendace/fo_attendance.dart';
+import 'package:ajna/screens/attendace/manpower_deployment.dart';
 import 'package:ajna/screens/attendance/attendance_dashboard.dart';
 import 'package:ajna/screens/connectivity_handler.dart';
 import 'package:ajna/screens/crm/crm_home_screen.dart';
@@ -180,6 +181,7 @@ class _HomeScreenState extends State<HomeScreen> {
     'FO Visit',
     'Account Entry',
     'Attendance Report',
+    'Manpower Deployment',
     'Schedule Report',
     'Stored Data',
     'OT',
@@ -313,6 +315,12 @@ class _HomeScreenState extends State<HomeScreen> {
       'imagePath': null,
       'label': 'Attendance Report',
       'onTap': () => AttendanceReportScreen(),
+    },
+    {
+      'icon': Icons.groups_rounded,
+      'imagePath': null,
+      'label': 'Manpower Deployment',
+      'onTap': () => const ManpowerDeploymentScreen(),
     },
     {
       'icon': Icons.fact_check_rounded,
